@@ -1,37 +1,134 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""An in-memory distributed node for CDC Lab 2."""
 import json
 import os
+import queue
+import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import URLError
+from urllib.request import Request, build_opener, ProxyHandler
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+
+def covers(clock, other):
+    """True when clock is equal to or causally after other."""
+    return all(clock.get(name, 0) >= count for name, count in other.items())
+
+
+class Node:
+    def __init__(self, name, peers):
+        self.name = name
+        self.peers = peers
+        self.guard = threading.RLock()
+        self.lamport = 0
+        self.log = []
+        self.delivered = set()
+        # One FIFO channel per destination, shared by transfers and markers.
+        self.outgoing = {peer: queue.Queue() for peer in peers}
+        for peer in peers:
+            threading.Thread(target=self._send_loop, args=(peer,), daemon=True).start()
+
+    def _send_loop(self, peer):
+        """Retry the current packet until acknowledged; do not reorder it."""
+        opener = build_opener(ProxyHandler({}))
+        mailbox = self.outgoing[peer]
+        while True:
+            packet = mailbox.get()
+            url = f"http://{self.peers[peer]}/internal"
+            request = Request(url, json.dumps(packet).encode(),
+                              {"Content-Type": "application/json"}, method="POST")
+            while True:
+                try:
+                    with opener.open(request, timeout=1) as response:
+                        response.read()
+                    break
+                except (URLError, OSError):
+                    time.sleep(0.1)
+            mailbox.task_done()
+
+    def broadcast(self, packet):
+        for mailbox in self.outgoing.values():
+            mailbox.put(packet)
+
+    # Parts 1-3: chat clocks and causal delivery
+    def say(self, text):
+        self.lamport += 1
+        entry = {"text": text, "from": self.name, "lamport": self.lamport}
+        packet = {"type": "chat", "id": uuid.uuid4().hex, "entry": entry}
+        self._append_chat(packet)
+        self.broadcast(packet)
+
+    def _append_chat(self, packet):
+        entry = packet["entry"]
+        self.log.append(entry)
+        self.delivered.add(packet["id"])
+    def _receive_chat(self, packet):
+        if packet["id"] in self.delivered:
+            return
+        entry = packet["entry"]
+        self.lamport = max(self.lamport, entry["lamport"]) + 1
+        self._append_chat(packet)
+
+    def receive(self, packet):
+        kind = packet["type"]
+        if kind == "chat":
+            self._receive_chat(packet)
+        else:
+            raise ValueError("unknown packet type")
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
-        data = json.dumps(body).encode()
+    def reply(self, status, payload):
+        body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
 
-    def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+    def dispatch(self):
+        node = self.server.node
+        method, path = self.command, self.path
+        data = self.body() if method in ("POST", "PUT") else {}
+        # Protect shared state and queue ordering; no network calls under lock.
+        with node.guard:
+            if method == "GET" and path == "/health":
+                return 200, {"node": node.name}
+            if method == "GET" and path == "/log":
+                return 200, {"messages": list(node.log)}
+            if method == "POST" and path == "/say":
+                node.say(data["text"])
+                return 200, {"ok": True}
+            if method == "POST" and path == "/internal":
+                node.receive(data)
+                return 200, {"ok": True}
+            return 404, {"error": "not implemented"}
 
-    def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+    def handle_request(self):
+        try:
+            status, content = self.dispatch()
+        except (ValueError, TypeError, KeyError) as exc:
+            status, content = 400, {"error": str(exc)}
+        self.reply(status, content)
 
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+    do_GET = do_POST = do_PUT = handle_request
 
-    def log_message(self, *args):
+    def log_message(self, *_args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+def make_server(node, address=("0.0.0.0", 8000)):
+    server = ThreadingHTTPServer(address, Handler)
+    server.node = node
+    return server
+
+
+if __name__ == "__main__":
+    peers = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",") if p}
+    make_server(Node(os.environ["NODE_ID"], peers)).serve_forever()
