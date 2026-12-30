@@ -24,6 +24,8 @@ class Node:
         self.vector = {}
         self.log = []
         self.delivered = set()
+        self.seen = {}
+        self.waiting = {}
         # One FIFO channel per destination, shared by transfers and markers.
         self.outgoing = {peer: queue.Queue() for peer in peers}
         for peer in peers:
@@ -57,7 +59,8 @@ class Node:
         self.vector[self.name] = self.vector.get(self.name, 0) + 1
         entry = {"text": text, "from": self.name, "lamport": self.lamport,
                  "vc": self.vector.copy()}
-        packet = {"type": "chat", "id": uuid.uuid4().hex, "entry": entry}
+        packet = {"type": "chat", "id": uuid.uuid4().hex, "entry": entry,
+                  "seen": self.seen.copy()}
         self._append_chat(packet)
         self.broadcast(packet)
 
@@ -65,15 +68,27 @@ class Node:
         entry = packet["entry"]
         self.log.append(entry)
         self.delivered.add(packet["id"])
+        origin = entry["from"]
+        self.seen[origin] = self.seen.get(origin, 0) + 1
+
     def _receive_chat(self, packet):
-        if packet["id"] in self.delivered:
+        mid = packet["id"]
+        if mid in self.delivered or mid in self.waiting:
             return
-        entry = packet["entry"]
-        self.lamport = max(self.lamport, entry["lamport"]) + 1
-        for name, count in entry["vc"].items():
-            self.vector[name] = max(self.vector.get(name, 0), count)
-        self.vector[self.name] = self.vector.get(self.name, 0) + 1
-        self._append_chat(packet)
+        self.waiting[mid] = packet
+        # A newly delivered packet may unblock several other packets.
+        while True:
+            ready = next((p for p in self.waiting.values()
+                          if covers(self.seen, p["seen"])), None)
+            if ready is None:
+                return
+            del self.waiting[ready["id"]]
+            entry = ready["entry"]
+            self.lamport = max(self.lamport, entry["lamport"]) + 1
+            for name, count in entry["vc"].items():
+                self.vector[name] = max(self.vector.get(name, 0), count)
+            self.vector[self.name] = self.vector.get(self.name, 0) + 1
+            self._append_chat(ready)
 
     def receive(self, packet):
         kind = packet["type"]
