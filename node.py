@@ -21,6 +21,7 @@ class Node:
         self.peers = peers
         self.guard = threading.RLock()
         self.lamport = 0
+        self.vector = {}
         self.log = []
         self.delivered = set()
         # One FIFO channel per destination, shared by transfers and markers.
@@ -53,7 +54,9 @@ class Node:
     # Parts 1-3: chat clocks and causal delivery
     def say(self, text):
         self.lamport += 1
-        entry = {"text": text, "from": self.name, "lamport": self.lamport}
+        self.vector[self.name] = self.vector.get(self.name, 0) + 1
+        entry = {"text": text, "from": self.name, "lamport": self.lamport,
+                 "vc": self.vector.copy()}
         packet = {"type": "chat", "id": uuid.uuid4().hex, "entry": entry}
         self._append_chat(packet)
         self.broadcast(packet)
@@ -67,6 +70,9 @@ class Node:
             return
         entry = packet["entry"]
         self.lamport = max(self.lamport, entry["lamport"]) + 1
+        for name, count in entry["vc"].items():
+            self.vector[name] = max(self.vector.get(name, 0), count)
+        self.vector[self.name] = self.vector.get(self.name, 0) + 1
         self._append_chat(packet)
 
     def receive(self, packet):
