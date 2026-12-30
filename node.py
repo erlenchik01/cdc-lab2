@@ -26,6 +26,8 @@ class Node:
         self.delivered = set()
         self.seen = {}
         self.waiting = {}
+        self.versions = {}
+        self.key_counter = {}
         # One FIFO channel per destination, shared by transfers and markers.
         self.outgoing = {peer: queue.Queue() for peer in peers}
         for peer in peers:
@@ -90,10 +92,29 @@ class Node:
             self.vector[self.name] = self.vector.get(self.name, 0) + 1
             self._append_chat(ready)
 
+    # Part 4: each key has its own version clocks, independent of chat.
+    def _merge(self, key, incoming):
+        existing = self.versions.get(key, [])
+        if any(covers(v["vc"], incoming["vc"]) for v in existing):
+            return                    # duplicate or obsolete version
+        survivors = [v for v in existing if not covers(incoming["vc"], v["vc"])]
+        self.versions[key] = survivors + [incoming]
+
+    def put(self, key, value, context):
+        clock = dict(context)
+        counter = max(self.key_counter.get(key, 0), clock.get(self.name, 0)) + 1
+        clock[self.name] = counter
+        self.key_counter[key] = counter
+        version = {"value": value, "vc": clock}
+        self._merge(key, version)
+        self.broadcast({"type": "version", "key": key, "version": version})
+
     def receive(self, packet):
         kind = packet["type"]
         if kind == "chat":
             self._receive_chat(packet)
+        elif kind == "version":
+            self._merge(packet["key"], packet["version"])
         else:
             raise ValueError("unknown packet type")
 
@@ -128,6 +149,11 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, {"ok": True}
             if method == "POST" and path == "/internal":
                 node.receive(data)
+                return 200, {"ok": True}
+            if path.startswith("/kv/") and method == "GET":
+                return 200, {"versions": list(node.versions.get(path[4:], []))}
+            if path.startswith("/kv/") and method == "PUT":
+                node.put(path[4:], data["value"], data.get("context", {}))
                 return 200, {"ok": True}
             return 404, {"error": "not implemented"}
 
