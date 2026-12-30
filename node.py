@@ -28,6 +28,9 @@ class Node:
         self.waiting = {}
         self.versions = {}
         self.key_counter = {}
+        self.balance = 1000
+        self.receipts = set()
+        self.snapshots = {}
         # One FIFO channel per destination, shared by transfers and markers.
         self.outgoing = {peer: queue.Queue() for peer in peers}
         for peer in peers:
@@ -109,12 +112,48 @@ class Node:
         self._merge(key, version)
         self.broadcast({"type": "version", "key": key, "version": version})
 
+    # Part 6: Chandy-Lamport snapshot
+    def transfer(self, target, amount):
+        if target not in self.outgoing or type(amount) is not int or amount <= 0:
+            raise ValueError("invalid transfer")
+        if amount > self.balance:
+            raise ValueError("insufficient funds")
+        self.balance -= amount
+        self.outgoing[target].put({"type": "money", "id": uuid.uuid4().hex,
+                                   "origin": self.name, "amount": amount})
+
+    def start_snapshot(self, sid):
+        if sid in self.snapshots:
+            return
+        self.snapshots[sid] = {"balance": self.balance,
+                               "in_flight": {peer: [] for peer in self.peers},
+                               "open": set(self.peers)}
+        # Markers are enqueued atomically with recording the balance.
+        self.broadcast({"type": "marker", "id": sid, "origin": self.name})
+
+    def snapshot(self, sid):
+        state = self.snapshots[sid]
+        return {"balance": state["balance"], "done": not state["open"],
+                "in_flight": {p: list(amounts) for p, amounts in state["in_flight"].items()}}
+
     def receive(self, packet):
         kind = packet["type"]
         if kind == "chat":
             self._receive_chat(packet)
         elif kind == "version":
             self._merge(packet["key"], packet["version"])
+        elif kind == "money":
+            if packet["id"] in self.receipts:
+                return
+            self.receipts.add(packet["id"])
+            self.balance += packet["amount"]
+            for state in self.snapshots.values():
+                if packet["origin"] in state["open"]:
+                    state["in_flight"][packet["origin"]].append(packet["amount"])
+        elif kind == "marker":
+            sid = packet["id"]
+            self.start_snapshot(sid)
+            self.snapshots[sid]["open"].discard(packet["origin"])
         else:
             raise ValueError("unknown packet type")
 
@@ -155,6 +194,20 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/kv/") and method == "PUT":
                 node.put(path[4:], data["value"], data.get("context", {}))
                 return 200, {"ok": True}
+            if method == "GET" and path == "/balance":
+                return 200, {"balance": node.balance}
+            if method == "POST" and path == "/transfer":
+                node.transfer(data["to"], data["amount"])
+                return 200, {"ok": True}
+            if method == "POST" and path == "/snapshot":
+                sid = uuid.uuid4().hex
+                node.start_snapshot(sid)
+                return 200, {"id": sid}
+            if method == "GET" and path.startswith("/snapshot/"):
+                sid = path[len("/snapshot/"):]
+                if sid in node.snapshots:
+                    return 200, node.snapshot(sid)
+                return 404, {"error": "unknown snapshot"}
             return 404, {"error": "not implemented"}
 
     def handle_request(self):
